@@ -1,0 +1,811 @@
+---
+title: "WHPS"
+author: "Emma"
+date: "2026-12-07"
+output:
+  html_document: default
+  pdf_document: default
+  word_document: default
+---
+
+``
+```{r setup, include = FALSE}
+# Options for the knitted document
+#   echo = TRUE      : show the R code in the PDF
+#                      (set it to FALSE to show only text, tables, figures)
+#   warning/message  : hide package warnings and messages in the PDF
+#   dev = "png"      : figures as sharp PNG images (shows the Greek Delta)
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", dev = "png", dpi = 300)
+options(width = 75, knitr.kable.NA = "")
+```
+
+```
+What delta P measures
+
+Delta P (Gries 2013) measures how well one feature (the cue) predicts
+another feature (the outcome). It is directional: $\Delta P$(outcome
+$\mid$ cue) and $\Delta P$(cue $\mid$ outcome) are two different numbers.
+For every pair, the analysis builds a 2x2 table:
+
+|             | outcome yes | outcome no |
+|-------------|:-----------:|:----------:|
+| **cue yes** | a           | b          |
+| **cue no**  | c           | d          |
+
+$$\Delta P(\text{outcome} \mid \text{cue}) = \frac{a}{a+b} - \frac{c}{c+d}
+\qquad
+\Delta P(\text{cue} \mid \text{outcome}) = \frac{a}{a+c} - \frac{b}{b+d}$$
+
+Values run from -1 to 1: around 0 means no predictive value, a positive
+value means attraction, a negative value means repulsion. Read
+$\Delta P$(X $\mid$ Y) as "how well Y predicts X".
+
+Analyses for our paper: 
+
+- A.Verb (VL1) and subtype: the lexical fixedness of each subtype (RQ3).
+- B.Slot and slot within a subtype: candidate allostructions (RQ2).
+- C.Subtype and syntactic type of the focus: does the antecedent
+  predict the focus? (needs the column R_SYN_TYPE)
+- D.(optional) Verb in the WHPC versus the whole corpus:
+  collexeme-style attraction (needs corpus frequencies).
+
+
+```{r settings}
+# Load data file 
+data_file   <- "WHPCs FINAL oct 24.xlsx"
+out_folder  <- "results_deltaP"  # the Excel file and figures go here
+min_cue     <- 5     
+min_cooccur <- 5     
+alpha       <- 0.05  
+
+# Optional, only for analysis D: verb frequencies in the whole corpus
+corpus_file  <- "corpus_frequencies.csv"  # two columns: lemma, freq
+corpus_total <- NA   # total number of verb tokens in the Spoken BNC2014
+```
+
+
+```{r packages}
+# Install missing packages 
+packages <- c("readxl", "writexl", "ggplot2", "ggrepel", "knitr")
+missing  <- packages[!sapply(packages, requireNamespace, quietly = TRUE)]
+if (length(missing) > 0) {
+  install.packages(missing, repos = "https://cloud.r-project.org")
+}
+library(readxl)   # reads Excel files
+library(writexl)  # writes Excel files
+library(ggplot2)  # figures
+library(ggrepel)  # labels in figures that do not overlap
+library(knitr)    # tables in the PDF (kable)
+
+# Create the output folder 
+dir.create(out_folder, showWarnings = FALSE)
+
+# Helpers for the tables in the PDF:
+# a column header "Delta P(x | y)" ...
+dp_head <- function(x, y) paste0("$\\Delta P$(", x, " $\\mid$ ", y, ")")
+# ... and p-values, with very small values shown as "< .001"
+fmt_p <- function(p) ifelse(p < .001, "< .001", sprintf("%.3f", p))
+```
+
+# Read the data
+
+```{r read-data}
+# Reads the file and returns a data frame
+read_data <- function(path) {
+  if (tolower(tools::file_ext(path)) == "csv") {
+
+# count ; and , in the first line to pick the right separator
+    header    <- readLines(path, n = 1, warn = FALSE, encoding = "UTF-8")
+    n_semi    <- nchar(gsub("[^;]", "", header))
+    n_comma   <- nchar(gsub("[^,]", "", header))
+    separator <- if (n_semi > n_comma) ";" else ","
+    read.csv(path, sep = separator, stringsAsFactors = FALSE,
+             check.names = FALSE, fileEncoding = "UTF-8-BOM",
+             na.strings = c("", "NA"))
+  } else {
+    # Excel file: read the first sheet
+    as.data.frame(read_excel(path, sheet = 1, guess_max = 5000))
+  }
+}
+
+
+if (!file.exists(data_file)) {
+  if (interactive()) {
+    data_file <- file.choose()
+  } else {
+    stop("Data file '", data_file, "' not found in ", getwd(), ". ",
+         "Put it in the same folder as this .Rmd file, ",
+         "or write its full path in data_file (Settings).")
+  }
+}
+data <- read_data(data_file)
+cat("Read:", basename(data_file), "-", nrow(data), "rows,",
+    ncol(data), "columns\n")
+```
+
+# Clean and check the data
+
+```{r clean}
+required <- c("LABEL", "VL1")           # the analysis stops without these
+optional <- c("NP1", "MODAL", "TENSE", "ASPECT", "WH_WD", "R_SYN_TYPE")
+
+# Stop if a required column is missing; report missing optional columns
+if (!all(required %in% names(data))) {
+  stop("These columns are missing: ",
+       paste(setdiff(required, names(data)), collapse = ", "),
+       ". Please check that data_file points to the WHPC data.")
+}
+missing_cols <- setdiff(optional, names(data))
+if (length(missing_cols) > 0) {
+  cat("Missing columns (the analyses that need them are skipped):",
+      paste(missing_cols, collapse = ", "), "\n")
+}
+
+# Lower case, single spaces, empty cells as NA ("none" stays a category)
+clean <- function(x) {
+  x <- gsub("[[:space:]]+", " ", tolower(trimws(as.character(x))))
+  x[x %in% c("", "na", "nan", "n/a")] <- NA
+  x
+}
+for (k in intersect(c(required, optional), names(data))) {
+  data[[k]] <- clean(data[[k]])
+}
+data <- data[!is.na(data$LABEL), ]   # drop rows without a subtype label
+
+# Which optional analyses can run with this file?
+has_C <- "R_SYN_TYPE" %in% names(data)
+has_D <- file.exists(corpus_file) && !is.na(corpus_total)
+```
+
+```{r check}
+# The six subtypes, their names in tables and figures,
+# and the values from Table 1 of the draft paper
+subtypes <- c("action", "ps", "meta", "suggest", "evaluation", "existence")
+subtype_names <- c(action = "Action", ps = "Psychic State",
+                   meta = "Metalinguistic", suggest = "Suggestion",
+                   evaluation = "Evaluation", existence = "Existence")
+expected_n <- c(action = 710, ps = 445, meta = 346, suggest = 320,
+                evaluation = 221, existence = 79)
+table1_entropy <- c(action = .327, ps = .608, meta = .273, suggest = .279,
+                    evaluation = .343, existence = .334)
+
+# Labels that are not one of the six subtypes (e.g. typos)
+unknown <- setdiff(unique(data$LABEL), subtypes)
+if (length(unknown) > 0) {
+  cat("Unknown labels:", paste(unknown, collapse = ", "), "\n")
+}
+
+# Normalised Shannon entropy of VL1, computed as in Table 1:
+# H / log(number of different verbs in the whole data set)
+K_all <- length(unique(na.omit(data$VL1)))
+entropy <- function(x, K) {
+  p <- prop.table(table(x))
+  -sum(p * log(p)) / log(K)
+}
+H <- sapply(subtypes, function(s) {
+  entropy(na.omit(data$VL1[data$LABEL == s]), K_all)
+})
+
+# Check table: WHPCs and entropy per subtype, next to the paper's values
+check <- data.frame(
+  subtype         = subtypes,
+  n               = sapply(subtypes, function(s) sum(data$LABEL == s)),
+  n_paper         = as.integer(expected_n[subtypes]),
+  entropy_VL1     = round(H, 3),
+  entropy_Table_1 = as.numeric(table1_entropy[subtypes]),
+  row.names       = NULL
+)
+if (nrow(data) != 2121 || any(check$n != check$n_paper)) {
+  cat("WARNING: the counts differ from the 2,121 WHPCs in the paper.\n")
+}
+
+# All tables are collected in this list and saved to Excel at the end
+results <- list(`0_check` = check)
+```
+
+```{r check-table}
+kable(check, digits = 3,
+      col.names = c("Subtype", "n", "n in paper", "Entropy VL1",
+                    "Entropy Table 1"),
+      caption = "Data check: WHPCs and normalised VL1 entropy per subtype")
+```
+
+
+# The delta P function
+
+```{r delta-p-function}
+# Computes delta P in both directions for every (cue, outcome) pair,
+# plus a Fisher exact test per pair, corrected for multiple testing
+#   df          : the data
+#   cue_col     : column with the cue (e.g. "VL1")
+#   outcome_col : column with the outcome (e.g. "LABEL")
+delta_p_table <- function(df, cue_col, outcome_col,
+                          min_cue = 5, min_cooccur = 5) {
+  x <- df[[cue_col]]
+  y <- df[[outcome_col]]
+  # Only use rows where both values are known
+  ok <- !is.na(x) & !is.na(y)
+  x  <- x[ok]
+  y  <- y[ok]
+  # Keep cues that occur at least min_cue times
+  cue_freq <- table(x)
+  cues     <- names(cue_freq)[cue_freq >= min_cue]
+  outcomes <- sort(unique(y))
+  # Nothing to compare if either side has only one value
+  if (length(cues) < 1 || length(unique(x)) < 2 || length(outcomes) < 2) {
+    return(NULL)
+  }
+  # All combinations of a cue value and an outcome value
+  combos <- expand.grid(cue = cues, outcome = outcomes,
+                        stringsAsFactors = FALSE)
+  rows <- lapply(seq_len(nrow(combos)), function(i) {
+    is_cue     <- x == combos$cue[i]
+    is_outcome <- y == combos$outcome[i]
+    # The four cells of the 2x2 table
+    a <- sum(is_cue & is_outcome)
+    b <- sum(is_cue & !is_outcome)
+    c <- sum(!is_cue & is_outcome)
+    d <- sum(!is_cue & !is_outcome)
+    # Fisher exact test on the 2x2 table
+    p <- tryCatch(fisher.test(matrix(c(a, c, b, d), nrow = 2))$p.value,
+                  error = function(e) NA)
+    data.frame(a = a, b = b, c = c, d = d,
+               n_cue = a + b, n_outcome = a + c,
+               dP_outcome_given_cue = a / (a + b) - c / (c + d),
+               dP_cue_given_outcome = a / (a + c) - b / (b + d),
+               p_fisher = p)
+  })
+  res <- cbind(combos, do.call(rbind, rows))
+  # Correct the p-values for the number of tests in this table
+  res$p_adjusted <- p.adjust(res$p_fisher, method = "BH")
+  # Keep pairs that co-occur often enough and have a valid delta P
+  keep <- res$a >= min_cooccur & is.finite(res$dP_outcome_given_cue) &
+    is.finite(res$dP_cue_given_outcome)
+  res <- res[keep, ]
+  res$significant <- res$p_adjusted < alpha
+  # Round for readability
+  res$dP_outcome_given_cue <- round(res$dP_outcome_given_cue, 3)
+  res$dP_cue_given_outcome <- round(res$dP_cue_given_outcome, 3)
+  res$p_fisher   <- signif(res$p_fisher, 3)
+  res$p_adjusted <- signif(res$p_adjusted, 3)
+  rownames(res) <- NULL
+  res
+}
+
+# Gives the general columns names that say which direction they are,
+# e.g. "dP_subtype_given_verb" instead of "dP_outcome_given_cue"
+rename_cols <- function(df, cue_name, outcome_name) {
+  old <- c("cue", "outcome", "a", "n_cue", "n_outcome",
+           "dP_outcome_given_cue", "dP_cue_given_outcome")
+  new <- c(cue_name, outcome_name, "n_cooccur",
+           paste0("n_", cue_name), paste0("n_", outcome_name),
+           paste0("dP_", outcome_name, "_given_", cue_name),
+           paste0("dP_", cue_name, "_given_", outcome_name))
+  names(df)[match(old, names(df))] <- new
+  # Drop the cells b, c and d (they follow from the counts)
+  df[, setdiff(names(df), c("b", "c", "d"))]
+}
+```
+
+# Analysis A: verb and subtype (lexical fixedness)
+
+- $\Delta P$(verb $\mid$ subtype): how strongly does the subtype rely on this
+  one verb? This is the measure of lexical fixedness.
+- $\Delta P$(subtype $\mid$ verb): how well does the verb identify the
+  subtype? Note: this direction is partly built in, because the subtypes
+  were labelled largely on the basis of the verb.
+
+```{r analysis-A}
+A <- delta_p_table(data, "VL1", "LABEL", min_cue, min_cooccur)
+if (is.null(A)) stop("Analysis A: too few verbs or subtypes in the data.")
+A <- rename_cols(A, "verb", "subtype")
+# Sort by subtype, then by how strongly the subtype relies on the verb
+A <- A[order(match(A$subtype, subtypes), -A$dP_verb_given_subtype), ]
+results$A_verb_subtype <- A
+
+# Summary per subtype: the core verb (highest dP(verb | subtype))
+# and the second verb
+A_summary <- do.call(rbind, lapply(subtypes, function(s) {
+  tab <- A[A$subtype == s & A$dP_verb_given_subtype > 0, ]
+  tab <- tab[order(-tab$dP_verb_given_subtype), ]
+  n_s <- sum(data$LABEL == s)
+  data.frame(
+    subtype         = s,
+    n               = n_s,
+    n_verbs         = length(unique(na.omit(data$VL1[data$LABEL == s]))),
+    entropy_VL1     = check$entropy_VL1[check$subtype == s],
+    core_verb       = tab$verb[1],
+    share_core_verb = round(tab$n_cooccur[1] / n_s, 2),
+    dP_core_given_sub   = tab$dP_verb_given_subtype[1],
+    dP_sub_given_core   = tab$dP_subtype_given_verb[1],
+    second_verb         = tab$verb[2],
+    dP_second_given_sub = tab$dP_verb_given_subtype[2]
+  )
+}))
+results$A_summary <- A_summary
+```
+
+```{r table-A}
+# Show the second verb and its delta P in one column
+A_show <- A_summary
+A_show$second_verb <- ifelse(
+  is.na(A_show$second_verb), "",
+  sprintf("%s (%.3f)", A_show$second_verb, A_show$dP_second_given_sub))
+A_show$dP_second_given_sub <- NULL
+A_show$entropy_VL1 <- NULL            # already in the data check table
+A_show$subtype <- subtype_names[A_show$subtype]
+kable(A_show, digits = 3,
+      col.names = c("Subtype", "n", "Verbs", "Core verb", "Share",
+                    dp_head("v", "s"), dp_head("s", "v"),
+                    "Second verb"),
+      caption = paste("Analysis A: the core verb of each subtype",
+                      "(v = verb, s = subtype; Share = share of the",
+                      "subtype's WHPCs with the core verb)"))
+```
+
+```{r figure-A-data}
+# Figure A: every verb-subtype pair with attraction (delta P > 0)
+fig_A <- A[A$dP_subtype_given_verb > 0 & A$dP_verb_given_subtype > 0, ]
+fig_A$Subtype <- factor(subtype_names[fig_A$subtype],
+                        levels = subtype_names)
+cap_A <- paste("Verb-subtype association: both directions of $\\Delta P$",
+               "for every pair with attraction.",
+               "Point size = number of co-occurrences.")
+```
+
+```{r figure-A, fig.width = 9, fig.height = 6.5, out.width = "100%", fig.cap = cap_A}
+# Axis labels (the Delta is added in labs() below)
+x_lab <- "(subtype | verb): how well the verb predicts the subtype"
+y_lab <- "(verb | subtype): how strongly the subtype relies on the verb"
+
+p_A <- ggplot(fig_A, aes(x = dP_subtype_given_verb,
+                         y = dP_verb_given_subtype)) +
+  # one point per pair; point size = number of co-occurrences
+  geom_point(aes(colour = Subtype, size = n_cooccur), alpha = 0.75) +
+  # label the verbs that occur at least 10 times in the subtype
+  geom_text_repel(data = fig_A[fig_A$n_cooccur >= 10, ],
+                  aes(label = verb, colour = Subtype), size = 3.4,
+                  max.overlaps = Inf, show.legend = FALSE, seed = 1) +
+  # grey notes that explain the corners of the plot
+  annotate("text", x = 1, y = 1, hjust = 1, vjust = 1, size = 3.3,
+           colour = "grey45",
+           label = "core verb that also identifies the subtype") +
+  annotate("text", x = 1, y = 0.3, hjust = 1, size = 3.3,
+           colour = "grey45",
+           label = "good cue, but the subtype uses many verbs") +
+  annotate("text", x = 0, y = 1, hjust = 0, vjust = 1, size = 3.3,
+           colour = "grey45",
+           label = "core verb shared with another subtype") +
+  scale_size_area(max_size = 9, name = "Co-occurrences") +
+  scale_x_continuous(limits = c(0, 1)) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(x = bquote(Delta * P * .(x_lab)),
+       y = bquote(Delta * P * .(y_lab)),
+       title = "Verb-subtype association in WHPC antecedents (VL1)",
+       caption = paste0("Spoken BNC2014, n = ", nrow(data),
+                        " WHPCs; pairs with at least ", min_cooccur,
+                        " co-occurrences")) +
+  theme_minimal(base_size = 12)
+
+# Save the figure as PNG (for the paper) and show it in this document
+ggsave(file.path(out_folder, "A_verb_subtype.png"), p_A,
+       width = 9, height = 6.5, dpi = 300, bg = "white")
+print(p_A)
+```
+
+Extra check for A. Donis the core verb of both Action and Suggestion.
+Which other slot tells them apart? Only do-antecedents of these two
+subtypes are used. The table shows the rows for Suggestion; the rows for
+Action are the mirror image.
+
+```{r do-check}
+do_data <- data[data$VL1 %in% "do" &
+                  data$LABEL %in% c("action", "suggest"), ]
+A_do <- NULL
+if (all(c("MODAL", "NP1") %in% names(do_data)) &&
+    length(unique(do_data$LABEL)) == 2) {
+  # Recode MODAL as "modal" vs. "no modal"
+  do_data$HAS_MODAL <- ifelse(do_data$MODAL == "none", "no modal", "modal")
+  do_modal <- delta_p_table(do_data, "HAS_MODAL", "LABEL",
+                            min_cue, min_cooccur)
+  do_np1   <- delta_p_table(do_data, "NP1", "LABEL", min_cue, min_cooccur)
+  if (!is.null(do_modal)) do_modal <- cbind(slot = "HAS_MODAL", do_modal)
+  if (!is.null(do_np1))   do_np1   <- cbind(slot = "NP1", do_np1)
+  A_do <- rbind(do_modal, do_np1)
+  if (!is.null(A_do)) {
+    # Keep the rows for Suggestion
+    A_do <- rename_cols(A_do[A_do$outcome == "suggest", ],
+                        "value", "subtype")
+    rownames(A_do) <- NULL
+    results$A_do_action_suggest <- A_do
+  }
+}
+```
+
+```{r do-check-table}
+if (!is.null(A_do)) {
+  kable(data.frame(A_do$slot, A_do$value, A_do$n_cooccur,
+                   A_do$dP_subtype_given_value,
+                   A_do$dP_value_given_subtype,
+                   fmt_p(A_do$p_adjusted)),
+        digits = 3,
+        col.names = c("Slot", "Value", "n", dp_head("Suggestion", "value"),
+                      dp_head("value", "Suggestion"), "p (BH)"),
+        caption = "Extra check: Suggestion versus Action with do")
+}
+```
+
+Analysis B: slots within the antecedent (candidate allostructions)
+
+Within each subtype: which values of two slots predict each other? A pair
+that is strong in both directions is a fixed chunk, and so a candidate
+allostruction. The column mutual is the weaker of the two directions, so
+it is only high if both directions are high. The p-values are corrected
+over all tests of analysis B together.
+
+```{r analysis-B}
+# The six slot pairs that are compared within each subtype
+slot_pairs <- list(c("NP1", "VL1"), c("MODAL", "VL1"), c("TENSE", "VL1"),
+                   c("ASPECT", "VL1"), c("WH_WD", "VL1"), c("NP1", "MODAL"))
+B_list <- list()
+for (s in subtypes) {
+  for (pair in slot_pairs) {
+    if (!all(pair %in% names(data))) next   # skip missing columns
+    # One subtype at a time; filter on co-occurrence after the correction
+    tab <- delta_p_table(data[data$LABEL == s, ], pair[1], pair[2],
+                         min_cue = min_cue, min_cooccur = 0)
+    if (is.null(tab) || nrow(tab) == 0) next
+    tab$subtype <- s
+    tab$slot_1  <- pair[1]
+    tab$slot_2  <- pair[2]
+    B_list[[length(B_list) + 1]] <- tab
+  }
+}
+has_B <- length(B_list) > 0
+
+if (has_B) {
+  B <- do.call(rbind, B_list)
+  # Correct over ALL tests of analysis B together, then filter
+  B$p_adjusted  <- signif(p.adjust(B$p_fisher, method = "BH"), 3)
+  B$significant <- B$p_adjusted < alpha
+  B <- B[B$a >= min_cooccur, ]
+  # Readable name of the pair, e.g. "NP1 = none + VL1 = happen"
+  B$combination <- paste0(B$slot_1, " = ", B$cue, " + ",
+                          B$slot_2, " = ", B$outcome)
+  B$dP_slot2_given_slot1 <- B$dP_outcome_given_cue
+  B$dP_slot1_given_slot2 <- B$dP_cue_given_outcome
+  # "mutual" = the weaker of the two directions
+  B$mutual <- pmin(B$dP_slot2_given_slot1, B$dP_slot1_given_slot2)
+  B <- B[, c("subtype", "combination", "slot_1", "cue", "slot_2",
+             "outcome", "a", "n_cue", "n_outcome",
+             "dP_slot2_given_slot1", "dP_slot1_given_slot2", "mutual",
+             "p_fisher", "p_adjusted", "significant")]
+  old <- c("cue", "outcome", "a", "n_cue", "n_outcome")
+  names(B)[match(old, names(B))] <- c("value_1", "value_2", "n_cooccur",
+                                      "n_value_1", "n_value_2")
+  B <- B[order(match(B$subtype, subtypes), -B$mutual), ]
+  rownames(B) <- NULL
+  results$B_slots_per_subtype <- B
+
+  # All significant pairs with attraction, and the 5 strongest per subtype
+  B_sig <- B[B$significant & B$mutual > 0, ]
+  B_candidates <- do.call(rbind, lapply(subtypes, function(s) {
+    head(B_sig[B_sig$subtype == s, ], 5)
+  }))
+  rownames(B_candidates) <- NULL
+  results$B_candidates <- B_candidates
+}
+
+# Table with the most important columns of B
+show_B <- function(tab, caption) {
+  kable(data.frame(subtype_names[tab$subtype], tab$combination,
+                   tab$n_cooccur, tab$dP_slot2_given_slot1,
+                   tab$dP_slot1_given_slot2, fmt_p(tab$p_adjusted)),
+        digits = 3,
+        col.names = c("Subtype", "Slot 1 + slot 2", "n",
+                      dp_head("2", "1"), dp_head("1", "2"), "p (BH)"),
+        caption = paste0(caption, " (1 = slot 1, 2 = slot 2)"))
+}
+```
+
+```{r table-B, eval = has_B, echo = has_B}
+show_B(B_candidates,
+       "Analysis B: candidate allostructions (top 5 per subtype)")
+```
+
+
+```{r analysis-C, eval = has_C, echo = has_C}
+# Unify spelling: "that-clause" / "to_inf" -> "that clause" / "to inf"
+data$FOCUS_TYPE <- gsub("[-_]", " ", data$R_SYN_TYPE)
+
+# Cross table: number of WHPCs per subtype and focus type
+crosstab <- table(factor(data$LABEL, levels = subtypes), data$FOCUS_TYPE)
+crosstab <- as.data.frame.matrix(crosstab)
+crosstab <- cbind(subtype = rownames(crosstab), crosstab)
+results$C_crosstab <- crosstab
+
+# Share of truncated (interrupted) foci per subtype
+C_truncated <- data.frame(
+  subtype   = subtypes,
+  n         = sapply(subtypes, function(s) {
+    sum(data$LABEL == s & !is.na(data$FOCUS_TYPE))
+  }),
+  truncated = sapply(subtypes, function(s) {
+    sum(data$LABEL == s & data$FOCUS_TYPE %in% "truncated")
+  }),
+  row.names = NULL
+)
+C_truncated$share <- round(C_truncated$truncated / C_truncated$n, 3)
+results$C_truncated <- C_truncated
+
+# Only foci that have a form: no 'truncated' and no empty values
+data_C <- data[!is.na(data$FOCUS_TYPE) &
+                 data$FOCUS_TYPE != "truncated", ]
+# Delta P between subtype and focus type (all cells, for the heatmap)
+C <- delta_p_table(data_C, "LABEL", "FOCUS_TYPE", min_cue, min_cooccur = 0)
+if (is.null(C)) stop("Analysis C: R_SYN_TYPE has too few values.")
+C <- rename_cols(C, "subtype", "focustype")
+C <- C[order(match(C$subtype, subtypes),
+             -C$dP_focustype_given_subtype), ]
+results$C_subtype_focus <- C
+
+# Delta P between verb and focus type (verbs that occur at least 10 times)
+C_verb <- delta_p_table(data_C, "VL1", "FOCUS_TYPE",
+                        min_cue = 10, min_cooccur = min_cooccur)
+if (!is.null(C_verb)) {
+  C_verb <- rename_cols(C_verb, "verb", "focustype")
+  C_verb <- C_verb[order(-C_verb$dP_focustype_given_verb), ]
+  results$C_verb_focus <- C_verb
+}
+
+# The most strongly predicted focus type for each subtype
+C_top <- do.call(rbind, lapply(subtypes, function(s) {
+  C[C$subtype == s, ][1, ]
+}))
+```
+
+```{r table-C, eval = has_C, echo = has_C}
+kable(crosstab, row.names = FALSE,
+      caption = "Analysis C: WHPCs per subtype and focus type")
+kable(C_truncated, digits = 3,
+      col.names = c("Subtype", "n", "Truncated", "Share truncated"),
+      caption = "Analysis C: truncated foci per subtype")
+kable(data.frame(subtype_names[C_top$subtype], C_top$focustype,
+                 C_top$n_cooccur, C_top$dP_focustype_given_subtype,
+                 fmt_p(C_top$p_adjusted)),
+      digits = 3,
+      col.names = c("Subtype", "Focus type", "n",
+                    dp_head("focus", "subtype"), "p (BH)"),
+      caption = "Analysis C: the most strongly predicted focus per subtype")
+```
+
+```{r figure-C, eval = has_C, echo = has_C, fig.width = 10, fig.height = 5.5, out.width = "100%", fig.cap = "Analysis C: delta P of the focus type given the subtype."}
+# Heatmap of dP(focus type | subtype), focus types from phrase to clause
+focus_names <- c("np" = "NP", "pp" = "PP", "adjp" = "AdjP",
+                 "gerund" = "gerund", "to inf" = "to-infinitive",
+                 "bare inf" = "bare infinitive",
+                 "that clause" = "that-clause", "bfcmc" = "BFCMC")
+fig_C <- C
+fig_C$Focus <- ifelse(fig_C$focustype %in% names(focus_names),
+                      focus_names[fig_C$focustype], fig_C$focustype)
+fig_C$Focus <- factor(fig_C$Focus,
+                      levels = unique(c(focus_names, sort(fig_C$Focus))))
+fig_C$Focus <- droplevels(fig_C$Focus)
+fig_C$Subtype <- factor(subtype_names[fig_C$subtype],
+                        levels = rev(subtype_names))
+fig_C$few <- fig_C$n_cooccur < min_cooccur   # small cells in grey
+limit <- max(abs(fig_C$dP_focustype_given_subtype), na.rm = TRUE)
+
+p_C <- ggplot(fig_C, aes(x = Focus, y = Subtype,
+                         fill = dP_focustype_given_subtype)) +
+  geom_tile(colour = "white") +
+  # each cell shows delta P and the number of cases
+  geom_text(aes(label = sprintf("%.2f\nn=%d", dP_focustype_given_subtype,
+                                n_cooccur), colour = few),
+            size = 3, show.legend = FALSE) +
+  scale_colour_manual(values = c(`FALSE` = "black", `TRUE` = "grey60")) +
+  # blue = attraction, red = repulsion, white = 0
+  scale_fill_gradient2(low = "#b2182b", mid = "white", high = "#2166ac",
+                       midpoint = 0, limits = c(-limit, limit),
+                       name = expression(Delta * P * "(focus | subtype)")) +
+  labs(x = "Syntactic type of the focus (R_SYN_TYPE)", y = NULL,
+       title = "Does the antecedent subtype predict the form of the focus?",
+       caption = paste0("Spoken BNC2014; ", nrow(data_C),
+                        " WHPCs with a complete focus",
+                        " (truncated excluded); grey: fewer than ",
+                        min_cooccur, " cases")) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1),
+        panel.grid = element_blank())
+
+ggsave(file.path(out_folder, "C_subtype_focus.png"), p_C,
+       width = 10, height = 5.5, dpi = 300, bg = "white")
+print(p_C)
+```
+
+Analysis D (optional): the WHPC versus the whole corpus
+
+Which verbs are over-represented in WHPC antecedents compared with the
+whole Spoken BNC2014 (collexeme analysis)?
+
+```{r analysis-D, eval = has_D, echo = has_D}
+corpus <- read_data(corpus_file)
+names(corpus) <- tolower(names(corpus))
+corpus$lemma <- clean(corpus$lemma)
+# Add up the frequencies if a lemma occurs more than once
+corpus <- aggregate(freq ~ lemma, data = corpus, FUN = sum)
+
+N_whpc    <- sum(!is.na(data$VL1))   # verbs in WHPC antecedents
+whpc_freq <- table(data$VL1)
+verbs     <- names(whpc_freq)[whpc_freq >= min_cue]
+D <- do.call(rbind, lapply(verbs, function(v) {
+  a <- as.numeric(whpc_freq[v])        # the verb in a WHPC antecedent
+  f <- corpus$freq[corpus$lemma == v]
+  if (length(f) == 0 || f < a) return(NULL)
+  b <- f - a                           # the verb elsewhere in the corpus
+  c <- N_whpc - a                      # other verbs in WHPC antecedents
+  d <- corpus_total - a - b - c        # other verbs elsewhere
+  p <- fisher.test(matrix(c(a, c, b, d), nrow = 2))$p.value
+  data.frame(verb = v, n_in_WHPC = a, n_in_corpus = f,
+             dP_verb_given_WHPC = round(a / (a + c) - b / (b + d), 4),
+             dP_WHPC_given_verb = round(a / (a + b) - c / (c + d), 4),
+             p_fisher = p)
+}))
+D$p_adjusted <- signif(p.adjust(D$p_fisher, method = "BH"), 3)
+D$p_fisher   <- signif(D$p_fisher, 3)
+D <- D[order(-D$dP_verb_given_WHPC), ]
+rownames(D) <- NULL
+results$D_corpus <- D
+```
+
+```{r table-D, eval = has_D, echo = has_D}
+kable(data.frame(head(D[, 1:5], 10), p = fmt_p(head(D$p_adjusted, 10))),
+      digits = 4,
+      col.names = c("Verb", "n in WHPC", "n in corpus",
+                    dp_head("verb", "WHPC"), dp_head("WHPC", "verb"),
+                    "p (BH)"),
+      caption = "Analysis D: the 10 verbs most attracted to the WHPC")
+```
+
+Save the results
+
+```{r save}
+# One Excel file with one sheet per table
+out_file <- file.path(out_folder, "deltaP_results.xlsx")
+write_xlsx(results, out_file)
+# List what was saved
+saved <- c(paste0("Saved in the folder ", out_folder, ":"),
+           paste(basename(out_file), "with the sheets:"),
+           paste("  -", names(results)),
+           "Figures:",
+           paste("  -", list.files(out_folder, pattern = "png$")))
+cat(saved, sep = "\n")
+```
+
+\newpage
+
+Additional tables
+
+These are the longer tables that the results below are based on. The full
+tables (also non-significant pairs) are in the Excel file.
+
+```{r appendix-A}
+A_sig <- A[A$significant & A$dP_verb_given_subtype > 0, ]
+kable(data.frame(subtype_names[A_sig$subtype], A_sig$verb,
+                 A_sig$n_cooccur, A_sig$dP_verb_given_subtype,
+                 A_sig$dP_subtype_given_verb, fmt_p(A_sig$p_adjusted)),
+      digits = 3,
+      col.names = c("Subtype", "Verb", "n", dp_head("verb", "subtype"),
+                    dp_head("subtype", "verb"), "p (BH)"),
+      caption = "Analysis A: all significant verb-subtype attractions")
+```
+
+```{r appendix-B, eval = has_B, echo = has_B}
+show_B(B_sig, "Analysis B: all significant slot pairs with attraction")
+```
+
+\newpage
+
+Results
+
+The numbers in this section come from the run on
+`WHPCs FINAL oct 24.xlsx` *with the default settings (at least 5
+co-occurrences; Fisher exact test with Benjamini-Hochberg correction,
+$\alpha$ = .05). If you change the data or the settings, check them
+against the tables above.*
+
+Data check
+
+The data contain 2,121 WHPCs, and the number per subtype is exactly the
+same as in the draft (Action 710, Psychic State 445, Metalinguistic 346,
+Suggestion 320, Evaluation 221, Existence 79). The normalised VL1
+entropies reproduce Table 1; the differences of at most .001 are due to
+rounding. The delta P analysis therefore uses the same data as the rest of
+the paper.
+
+Analysis A: lexical fixedness of the subtypes (RQ3)
+
+$\Delta P$(verb $\mid$ subtype) shows how strongly a subtype relies on one
+verb; $\Delta P$(subtype $\mid$ verb) shows how well that verb identifies
+the subtype. The subtypes fall into three groups.
+
+1. A fixed core verb that also identifies the subtype: Metalinguistic,
+   Evaluation and Existence. Metalinguistic WHPCs rely on *say* (64% of
+   the antecedents; $\Delta P$(say $\mid$ meta) = .64), and *say* in turn
+   strongly identifies the subtype ($\Delta P$(meta $\mid$ say) = .90).
+   Evaluation behaves the same way with *be* (66%; .64 and .79).
+   Existence is weaker: have occurs in about half of the cases (48%;
+   .48), but when have occurs, the WHPC is nearly always Existence (.83).
+2. A shared core verb: Action and Suggestion.** Both subtypes are built
+   around *do* (64% and 68% of the antecedents; $\Delta P$(do $\mid$
+   subtype) = .48 and .43). As a result, *do* on its own is a weak cue for
+   either subtype ($\Delta P$(action $\mid$ do) = .49; $\Delta P$(suggest
+   $\mid$ do) = .25). The extra check shows what separates the two: among
+   *do*-antecedents, a modal is a strong cue for Suggestion (.73 in both
+   directions), and so is a second-person subject (.53 and .41). A typical
+   Suggestion WHPC is therefore *what you could/should do is ...*, while
+   Action WHPCs with *do* mostly have no modal (e.g. *what I did was ...*).
+3. No real core verb: Psychic State.** Its most typical verb, *think*,
+   covers only 18% of the cases ($\Delta P$(think $\mid$ ps) = .17), and
+   the subtype has the highest entropy (.608) with 81 different verbs.
+   *Think* is still a good cue for the subtype ($\Delta P$(ps $\mid$ think)
+   = .80): when it occurs, the WHPC is mostly Psychic State.
+
+This ranking largely matches the entropies in Table 1, with Psychic State
+as the most open subtype. Evaluation is the exception: it has a strong core
+verb (*be*), but also a long tail of other verbs (46 types), which raises
+its entropy. Note that $\Delta P$(subtype $\mid$ verb) is partly built in,
+because the subtypes were labelled largely on the basis of the verb; the
+direction $\Delta P$(verb $\mid$ subtype) is the more informative measure
+of lexical fixedness.
+
+Analysis B: candidate allostructions (RQ2)
+
+Within each subtype, we looked for combinations of two antecedent slots
+that predict each other in both directions. The strongest candidates are
+(values: $\Delta P$(slot 2 $\mid$ slot 1) / $\Delta P$(slot 1 $\mid$
+slot 2)):
+
+- **Action:** *what happened was ...*. No subject NP (the wh-word is the
+  subject) and the verb *happen* predict each other almost perfectly (.87 /
+  .95, n = 105). This is by far the strongest pair in the data. The other
+  Action pairs are weak (mutual value at most .26), e.g. *do* with a first-
+  or third-person subject (*what I/they did was ...*).
+- **Psychic State:** *what I'd like is ...* (*would* + *like*: .54 / .42,
+  n = 24), and *think* with progressive aspect (*what I'm thinking is ...*:
+  .28 / .24) or past tense (*what I thought was ...*: .23 / .29).
+- **Metalinguistic:** *what I mean is ...* (simple aspect + *mean*: .28 /
+  .55, n = 52) and *what I'm saying is ...* (progressive + *say*: .24 / .27,
+  n = 125).
+- **Suggestion:** *what you need (to do) is ...* (no modal + *need*: .36 /
+  .75, n = 36). *Could* + *do* (*what you could do is ...*) is significant
+  but weaker (.28 / .15, n = 39). The pair no subject NP + *happen* (.50 /
+  .98) rests on only 5 cases and should not be overinterpreted.
+- **Evaluation:** *be* with *what* (.52 / .50, n = 124) and with no
+  subject NP (.42 / .46, n = 94), as in *what's important is ...*.
+- **Existence:** no significant pairs. With 79 cases, the subtype is too
+  small for this analysis.
+
+The clearest candidate allostructions are therefore partly fixed chunks in
+which one verb comes with one specific form of the other slots: *what
+happened was* (Action), *what I mean is* and *what I'm saying is*
+(Metalinguistic), *what I'd like is* (Psychic State), *what you need is*
+(Suggestion) and *what's ADJ is* (Evaluation).
+
+Analyses C and D
+
+`r if (has_C) "Analysis C was run on this file; the results are in the tables and the heatmap of section 9 (they are not yet described here)." else "Analysis C was not run, because this file has no R_SYN_TYPE column. To test whether the subtype predicts the form of the focus, knit this document again with WHPCS_ann_FINAL.xlsx as data_file."`
+`r if (has_D) "Analysis D was run; see the table in section 10." else "Analysis D (comparison with the whole corpus) needs the frequencies of all verb lemmas in the Spoken BNC2014 from CQPweb and was not run."`
+
+Limitations
+
+- $\Delta P$(subtype $\mid$ verb) is partly circular, because the subtypes
+  were labelled largely on the basis of the verb.
+- Some pairs rest on few cases (n between 5 and 10); these are reported
+  but should be interpreted with care.
+- Many pairs were tested; all p-values are corrected for multiple testing
+  (Benjamini-Hochberg), in analysis B over all subtypes and slot pairs
+  together.
+```
+
