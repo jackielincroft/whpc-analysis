@@ -1,5 +1,5 @@
-# Wh-Pseudoclefts: Computational linguistic analysis code
-Computational linguistic analysis of wh-pseudocleft constructions (discriminatory SVM classification model, unsupervised clustering, perplexity, Dunn's forward delta p), that produced the results described in final paper.
+# Wh-Pseudoclefts: Analysis code
+Code for the relevant computational linguistic analysis of wh-pseudocleft constructions (discriminatory SVM classification model, unsupervised clustering, perplexity, Dunn's forward delta p), that produced the results described in final paper.
 
 
 ## File overview:
