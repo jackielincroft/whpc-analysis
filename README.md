@@ -4,7 +4,7 @@ Code for the relevant computational linguistic analysis of wh-pseudocleft constr
 
 ## File overview:
 
-**whpc_ann_FINAL.xlsx**: final version of WHPC data, including cleaned, original, and tagged antecedent, and both human-annotated and LLM-annotated linguistic features (described in appendix of paper)
+**whpc_ann_{DD.MM}.xlsx**: most recently used version of WHPC data, including cleaned, original, and tagged antecedent, and both human-annotated and LLM-annotated linguistic features (described in appendix of paper); this data is used in all code analysis
 
 **whpc_svm.ipynb**: python notebook for the code training an SVM to predict LABEL from SBERT word embedding of the antecedent
 
